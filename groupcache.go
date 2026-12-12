@@ -1,0 +1,102 @@
+package geecache
+
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+// 用于定义缓存不存在的时候，查询数据的回调函数
+type Getter interface {
+	Get(ctx context.Context, key string, dest Sink) error
+}
+
+type GetterFunc func(ctx context.Context, key string, dest Sink) error
+
+func (f GetterFunc) Get(ctx context.Context, key string, dest Sink) error {
+	return f(ctx, key, dest)
+}
+
+var (
+	mu     sync.RWMutex
+	groups = make(map[string]*Group)
+)
+
+func GetGroup(name string) *Group {
+	mu.RLock()
+	g := groups[name]
+	mu.RUnlock()
+	return g
+}
+
+func NewGroup(name string, cacheBytes int64, getter Getter) *Group {
+	if getter == nil {
+		panic("nil Getter")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if _, dup := groups[name]; dup {
+		panic("duplicate registration of group " + name)
+	}
+	g := &Group{
+		name:       name,
+		getter:     getter,
+		cacheBytes: cacheBytes,
+	}
+	groups[name] = g
+	return g
+}
+
+type Group struct {
+	name       string
+	getter     Getter
+	cacheBytes int64
+	mainCache  cache
+}
+
+func (g *Group) Name() string {
+	return g.name
+}
+
+func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
+	if dest == nil {
+		return errors.New("groupcache: nil dest Sink")
+	}
+	if value, ok := g.lookupCache(key); ok {
+		return setSinkView(dest, value)
+	}
+	return g.load(ctx, key, dest)
+}
+
+func (g *Group) load(ctx context.Context, key string, dest Sink) error {
+	value, err := g.getLocally(ctx, key, dest)
+	if err != nil {
+		return err
+	}
+	g.populateCache(key, value, &g.mainCache)
+	return nil
+}
+
+func (g *Group) getLocally(ctx context.Context, key string, dest Sink) (ByteView, error) {
+	if err := g.getter.Get(ctx, key, dest); err != nil {
+		return ByteView{}, err
+	}
+	return dest.view()
+}
+
+func (g *Group) lookupCache(key string) (ByteView, bool) {
+	if g.cacheBytes <= 0 {
+		return ByteView{}, false
+	}
+	return g.mainCache.get(key)
+}
+
+func (g *Group) populateCache(key string, value ByteView, c *cache) {
+	if g.cacheBytes <= 0 {
+		return
+	}
+	c.add(key, value)
+	for c.bytes() > g.cacheBytes && c.items() > 0 {
+		c.removeOldest()
+	}
+}
