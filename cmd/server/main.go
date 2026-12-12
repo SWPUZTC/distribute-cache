@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"geecache"
 	"log"
 	"net/http"
+	"slices"
 )
 
 func main() {
@@ -14,6 +16,22 @@ func main() {
 		"user:1": "Tom",
 		"user:2": "Jack",
 	}
+
+	addr := flag.String("addr", "127.0.0.1:8001", "本地监听地址")
+	flag.Parse()
+	self := "http://" + *addr
+	nodes := []string{
+		"http://127.0.0.1:8001",
+		"http://127.0.0.1:8002",
+		"http://127.0.0.1:8003",
+	}
+
+	if !slices.Contains(nodes, self) {
+		log.Fatalf("节点列表中没有本机地址 %s", self)
+	}
+
+	pool := geecache.NewHTTPPool(self)
+	pool.Set(nodes...)
 
 	// 创建用户缓存，容量为1024字节
 	geecache.NewGroup("userNames", 1024, geecache.GetterFunc(func(ctx context.Context, key string, dest geecache.Sink) error {
@@ -26,5 +44,5 @@ func main() {
 	}))
 
 	// 启动服务
-	log.Fatal(http.ListenAndServe("127.0.0.1:8000", &geecache.HTTPPool{}))
+	log.Fatal(http.ListenAndServe(*addr, pool))
 }

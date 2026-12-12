@@ -1,16 +1,34 @@
 package geecache
 
 import (
+	"geecache/consistenthash"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 )
 
-// HTTP 服务对外提供缓存查询的默认路径
-const defaultBasePath = "/_groupcache/"
+const (
+	// HTTP 服务对外提供缓存查询的默认路径
+	defaultBasePath = "/_groupcache/"
+	// 每个物理节点对应的虚拟节点数量
+	defaultReplicas = 50
+)
 
-// TODO: 后续实现一致性数据、当前节点地址、其他节点地址
-type HTTPPool struct{}
+type HTTPPool struct {
+	// 当前节点的地址
+	self string
+	// 保护peers的并发访问
+	mu sync.RWMutex
+	// 维护集群中所有节点的一致性哈希环
+	peers *consistenthash.Map
+}
+
+func NewHTTPPool(self string) *HTTPPool {
+	return &HTTPPool{
+		self: self,
+	}
+}
 
 func (*HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path, ok := strings.CutPrefix(r.URL.Path, defaultBasePath)
@@ -54,4 +72,33 @@ func (*HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, err := value.WriteTo(w); err != nil {
 		log.Printf("write response: %v", err)
 	}
+}
+
+func (p *HTTPPool) Set(peers ...string) {
+	// 创建一个新的一致性哈希环
+	ring := consistenthash.New(defaultReplicas, nil)
+	// 将所有的物理节点添加到哈希环中
+	ring.Add(peers...)
+	// 使用新构建的哈希环替换旧哈希环
+	p.mu.Lock()
+	p.peers = ring
+	p.mu.Unlock()
+}
+
+func (p *HTTPPool) PickPeer(key string) (string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	// 1.尚未配置节点列表，由本机处理
+	if p.peers == nil {
+		return "", false
+	}
+
+	// 2.使用一致性哈希算法计算key所属的节点
+	owner := p.peers.Get(key)
+	// 3.哈希环为空或者当前节点就是负责该key的节点
+	if owner == "" || owner == p.self {
+		return "", false
+	}
+	return owner, true
 }
