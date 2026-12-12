@@ -26,7 +26,7 @@ func (h *httpGetter) Get(ctx context.Context, group, key string) (ByteView, erro
 	}
 	resp, err := peerClient.Do(req)
 	if err != nil {
-		return ByteView{}, nil
+		return ByteView{}, err
 	}
 	defer resp.Body.Close()
 	// 2.检查远程节点返回的HTTP状态码
@@ -36,7 +36,7 @@ func (h *httpGetter) Get(ctx context.Context, group, key string) (ByteView, erro
 	// 3.读取远程节点返回的缓存内容
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return ByteView{}, nil
+		return ByteView{}, err
 	}
 	return ByteView{b: data}, nil
 }

@@ -34,7 +34,7 @@ func main() {
 	pool.Set(nodes...)
 
 	// 创建用户缓存，容量为1024字节
-	geecache.NewGroup("userNames", 1024, geecache.GetterFunc(func(ctx context.Context, key string, dest geecache.Sink) error {
+	g := geecache.NewGroup("userNames", 1024, geecache.GetterFunc(func(ctx context.Context, key string, dest geecache.Sink) error {
 		log.Printf("查询数据库: %q", key)
 		name, ok := users[key]
 		if !ok {
@@ -42,6 +42,7 @@ func main() {
 		}
 		return dest.SetString(name)
 	}))
+	g.RegisterPeers(pool)
 
 	// 启动服务
 	log.Fatal(http.ListenAndServe(*addr, pool))

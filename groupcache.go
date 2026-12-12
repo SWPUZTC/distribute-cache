@@ -3,6 +3,7 @@ package geecache
 import (
 	"context"
 	"errors"
+	"log"
 	"sync"
 )
 
@@ -52,6 +53,7 @@ type Group struct {
 	getter     Getter
 	cacheBytes int64
 	mainCache  cache
+	peers      PeerPick
 }
 
 func (g *Group) Name() string {
@@ -69,6 +71,19 @@ func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
 }
 
 func (g *Group) load(ctx context.Context, key string, dest Sink) error {
+	if g.peers != nil {
+		if peer, ok := g.peers.PickPeer(key); ok {
+			value, err := peer.Get(ctx, g.name, key)
+			if err == nil {
+				return setSinkView(dest, value)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("远程查询失败，改为本地加载: %v", err)
+		}
+	}
+	// 从本地资源获取数据
 	value, err := g.getLocally(ctx, key, dest)
 	if err != nil {
 		return err
@@ -99,4 +114,8 @@ func (g *Group) populateCache(key string, value ByteView, c *cache) {
 	for c.bytes() > g.cacheBytes && c.items() > 0 {
 		c.removeOldest()
 	}
+}
+
+func (g *Group) RegisterPeers(peers PeerPick) {
+	g.peers = peers
 }

@@ -22,6 +22,8 @@ type HTTPPool struct {
 	mu sync.RWMutex
 	// 维护集群中所有节点的一致性哈希环
 	peers *consistenthash.Map
+	//维护节点地址与HTTP客户端的映射关系
+	httpGetters map[string]*httpGetter
 }
 
 func NewHTTPPool(self string) *HTTPPool {
@@ -79,26 +81,32 @@ func (p *HTTPPool) Set(peers ...string) {
 	ring := consistenthash.New(defaultReplicas, nil)
 	// 将所有的物理节点添加到哈希环中
 	ring.Add(peers...)
-	// 使用新构建的哈希环替换旧哈希环
+	getters := make(map[string]*httpGetter, len(peers))
+	for _, addr := range peers {
+		getters[addr] = &httpGetter{
+			baseURL: addr,
+		}
+	}
 	p.mu.Lock()
 	p.peers = ring
+	p.httpGetters = getters
 	p.mu.Unlock()
 }
 
-func (p *HTTPPool) PickPeer(key string) (string, bool) {
+func (p *HTTPPool) PickPeer(key string) (PeerGetter, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	// 1.尚未配置节点列表，由本机处理
 	if p.peers == nil {
-		return "", false
+		return nil, false
 	}
 
 	// 2.使用一致性哈希算法计算key所属的节点
 	owner := p.peers.Get(key)
 	// 3.哈希环为空或者当前节点就是负责该key的节点
 	if owner == "" || owner == p.self {
-		return "", false
+		return nil, false
 	}
-	return owner, true
+	return p.httpGetters[owner], true
 }

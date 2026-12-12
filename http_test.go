@@ -23,11 +23,14 @@ func TestPickPeer(t *testing.T) {
 
 		// 在当前哈希配置下，user:1 归节点 A 负责
 		if self == a {
-			if ok || peer != "" {
+			if ok || peer != nil {
 				t.Error("A 应该在本地处理")
 			}
-		} else if !ok || peer != a {
-			t.Errorf("%s 应该选中 A", self)
+			continue
+		}
+		client, isHTTP := peer.(*httpGetter)
+		if !ok || !isHTTP || client == nil || client.baseURL != a {
+			t.Errorf("%s 应该选中A", self)
 		}
 	}
 }
