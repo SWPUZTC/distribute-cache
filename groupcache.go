@@ -3,6 +3,7 @@ package geecache
 import (
 	"context"
 	"errors"
+	"geecache/singleflight"
 	"log"
 	"sync"
 )
@@ -54,6 +55,7 @@ type Group struct {
 	cacheBytes int64
 	mainCache  cache
 	peers      PeerPick
+	loadGroup  singleflight.Group
 }
 
 func (g *Group) Name() string {
@@ -67,7 +69,20 @@ func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
 	if value, ok := g.lookupCache(key); ok {
 		return setSinkView(dest, value)
 	}
-	return g.load(ctx, key, dest)
+	result, err := g.loadGroup.Do(key, func() (any, error) {
+		if value, ok := g.lookupCache(key); ok {
+			return value, nil
+		}
+		var value ByteView
+		if err := g.load(ctx, key, ByteViewSink(&value)); err != nil {
+			return nil, err
+		}
+		return value, nil
+	})
+	if err != nil {
+		return err
+	}
+	return setSinkView(dest, result.(ByteView))
 }
 
 func (g *Group) load(ctx context.Context, key string, dest Sink) error {
