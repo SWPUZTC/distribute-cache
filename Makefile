@@ -1,6 +1,9 @@
-.PHONY: test run proto
+.PHONY: test run proto query
 
 PORTS := 8001 8002 8003
+ADDR ?= 127.0.0.1:8002
+GROUP ?= userNames
+KEY ?= user:1
 
 test:
 	go test -count=1 -v ./...
@@ -16,11 +19,14 @@ run:
 	for port in $(PORTS); do \
 		addr="127.0.0.1:$$port"; \
 		"$$server" -addr "$$addr" > >(sed -u "s/^/[$$port] /") 2>&1 & \
-		echo "http://$$addr (PID $$!)"; \
+		echo "$$addr (PID $$!)"; \
 	done; \
 	for port in $(PORTS); do \
 		wait -n || { status=$$?; (( status > 128 )) || exit "$$status"; }; \
 	done
+
+query:
+	go run ./cmd/client -addr $(ADDR) -group $(GROUP) -key $(KEY)
 
 proto:
 	protoc --go_out=. --go_opt=paths=source_relative \
