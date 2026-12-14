@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	pb "geecache/groupcachepb"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestGroupCoalescesMiss(t *testing.T) {
@@ -92,16 +96,25 @@ func (s *countingSink) view() (ByteView, error) {
 	return s.inner.view()
 }
 
-func findRemoteKey(t *testing.T, pool *HTTPPool) string {
+func findRemoteKey(t *testing.T, picker PeerPick) string {
 	t.Helper()
 	for i := range 10000 {
 		key := fmt.Sprintf("remote-key-%d", i)
-		if _, ok := pool.PickPeer(key); ok {
+		if _, ok := picker.PickPeer(key); ok {
 			return key
 		}
 	}
 	t.Fatal("failed to find a key routed to a remote peer")
 	return ""
+}
+
+type stubGRPCServer struct {
+	pb.UnimplementedGroupCacheServer
+	get func(context.Context, *pb.GetRequest) (*pb.GetResponse, error)
+}
+
+func (s *stubGRPCServer) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+	return s.get(ctx, req)
 }
 
 var testGroupSeq atomic.Int64
@@ -408,15 +421,29 @@ func TestGroupOversizedItemAndDisabledCache(t *testing.T) {
 
 func TestGroupDistributedRoutingToOwner(t *testing.T) {
 	groupName := uniqueGroupName(t, "group")
-	const clientURL = "http://client-node.invalid"
+	const clientAddr = "127.0.0.1:19999"
 
-	ownerSrv := httptest.NewUnstartedServer(nil)
-	ownerURL := "http://" + ownerSrv.Listener.Addr().String()
-	ownerPool := NewHTTPPool(ownerURL)
-	ownerPool.Set(ownerURL, clientURL)
-	ownerSrv.Config.Handler = ownerPool
-	ownerSrv.Start()
-	defer ownerSrv.Close()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ownerAddr := lis.Addr().String()
+	ownerPool := NewGRPCPool(ownerAddr)
+	t.Cleanup(func() { _ = ownerPool.Close() })
+	if err := ownerPool.Set(ownerAddr, clientAddr); err != nil {
+		_ = lis.Close()
+		t.Fatalf("ownerPool.Set: %v", err)
+	}
+
+	srv := grpc.NewServer()
+	pb.RegisterGroupCacheServer(srv, ownerPool)
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
 
 	var ownerCalls, clientCalls atomic.Int32
 	ownerGroup := NewGroup(groupName, 1024, GetterFunc(func(ctx context.Context, key string, dest Sink) error {
@@ -425,8 +452,11 @@ func TestGroupDistributedRoutingToOwner(t *testing.T) {
 	}))
 	ownerGroup.RegisterPeers(ownerPool)
 
-	clientPool := NewHTTPPool(clientURL)
-	clientPool.Set(ownerURL, clientURL)
+	clientPool := NewGRPCPool(clientAddr)
+	t.Cleanup(func() { _ = clientPool.Close() })
+	if err := clientPool.Set(ownerAddr, clientAddr); err != nil {
+		t.Fatalf("clientPool.Set: %v", err)
+	}
 	clientGroup := &Group{
 		name:       groupName,
 		cacheBytes: 1024,
@@ -458,17 +488,21 @@ func TestGroupDistributedRoutingToOwner(t *testing.T) {
 }
 
 func TestGroupDistributedFallbackOnPeerFailure(t *testing.T) {
-	const clientURL = "http://client-node.invalid"
+	const clientAddr = "127.0.0.1:19999"
 
 	var remoteCalls, localCalls atomic.Int32
-	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		remoteCalls.Add(1)
-		http.Error(w, "peer down", http.StatusInternalServerError)
-	}))
-	defer failingSrv.Close()
+	failingAddr := startTestGRPCServer(t, &stubGRPCServer{
+		get: func(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+			remoteCalls.Add(1)
+			return nil, status.Error(codes.Internal, "peer down")
+		},
+	})
 
-	clientPool := NewHTTPPool(clientURL)
-	clientPool.Set(failingSrv.URL, clientURL)
+	clientPool := NewGRPCPool(clientAddr)
+	t.Cleanup(func() { _ = clientPool.Close() })
+	if err := clientPool.Set(failingAddr, clientAddr); err != nil {
+		t.Fatalf("clientPool.Set: %v", err)
+	}
 
 	clientGroup := &Group{
 		name:       t.Name(),
@@ -501,18 +535,23 @@ func TestGroupDistributedFallbackOnPeerFailure(t *testing.T) {
 }
 
 func TestGroupDistributedCanceledContextSkipsFallback(t *testing.T) {
-	const clientURL = "http://client-node.invalid"
+	const clientAddr = "127.0.0.1:19999"
 
 	started := make(chan struct{})
 	var closeOnce sync.Once
-	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		closeOnce.Do(func() { close(started) })
-		<-r.Context().Done()
-	}))
-	defer slowSrv.Close()
+	slowAddr := startTestGRPCServer(t, &stubGRPCServer{
+		get: func(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
+			closeOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	})
 
-	clientPool := NewHTTPPool(clientURL)
-	clientPool.Set(slowSrv.URL, clientURL)
+	clientPool := NewGRPCPool(clientAddr)
+	t.Cleanup(func() { _ = clientPool.Close() })
+	if err := clientPool.Set(slowAddr, clientAddr); err != nil {
+		t.Fatalf("clientPool.Set: %v", err)
+	}
 
 	var localCalls atomic.Int32
 	clientGroup := &Group{
@@ -530,8 +569,11 @@ func TestGroupDistributedCanceledContextSkipsFallback(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() {
-		<-started
-		cancel()
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 
 	var got string
@@ -557,8 +599,11 @@ func TestGroupRegisterPeersContractsAndConcurrency(t *testing.T) {
 		g.RegisterPeers(nil)
 	})
 
-	pool := NewHTTPPool("http://self.invalid")
-	pool.Set("http://self.invalid")
+	pool := NewGRPCPool("127.0.0.1:19998")
+	t.Cleanup(func() { _ = pool.Close() })
+	if err := pool.Set("127.0.0.1:19998"); err != nil {
+		t.Fatalf("pool.Set: %v", err)
+	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
