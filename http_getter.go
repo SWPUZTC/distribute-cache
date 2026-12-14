@@ -31,6 +31,7 @@ func (h *httpGetter) Get(ctx context.Context, group, key string) (ByteView, erro
 	defer resp.Body.Close()
 	// 2.检查远程节点返回的HTTP状态码
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return ByteView{}, fmt.Errorf("peer %s: %s", h.baseURL, resp.Status)
 	}
 	// 3.读取远程节点返回的缓存内容

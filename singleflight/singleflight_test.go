@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 func TestDo(t *testing.T) {
@@ -37,33 +37,79 @@ func TestDoErr(t *testing.T) {
 }
 
 func TestDoDupSuppress(t *testing.T) {
-	var g Group
-	c := make(chan string)
-	var calls int32
-	fn := func() (any, error) {
-		atomic.AddInt32(&calls, 1)
-		return <-c, nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var g Group
+		c := make(chan string)
+		var calls atomic.Int32
+		fn := func() (any, error) {
+			calls.Add(1)
+			return <-c, nil
+		}
 
-	const n = 10
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			v, err := g.Do("key", fn)
-			if err != nil {
-				t.Errorf("Do error: %v", err)
+		const n = 10
+		var wg sync.WaitGroup
+		for range n {
+			wg.Go(func() {
+				v, err := g.Do("key", fn)
+				if err != nil {
+					t.Errorf("Do error: %v", err)
+				}
+				if v.(string) != "bar" {
+					t.Errorf("got %q; want %q", v, "bar")
+				}
+			})
+		}
+		synctest.Wait()
+		c <- "bar"
+		wg.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Errorf("number of calls = %d; want 1", got)
+		}
+	})
+}
+
+func TestDoPanicUnblocksWaitersAndCleansUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Group
+		started := make(chan struct{})
+		release := make(chan struct{})
+		const panicMsg = "boom"
+
+		const callers = 8
+		panics := make([]any, callers)
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				defer func() {
+					panics[i] = recover()
+				}()
+				_, _ = g.Do("panic-key", func() (any, error) {
+					close(started)
+					<-release
+					panic(panicMsg)
+				})
+			})
+		}
+
+		<-started
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		for i, p := range panics {
+			if p != panicMsg {
+				t.Errorf("caller %d recovered %v, want %q", i, p, panicMsg)
 			}
-			if v.(string) != "bar" {
-				t.Errorf("got %q; want %q", v, "bar")
-			}
-			wg.Done()
-		}()
-	}
-	time.Sleep(100 * time.Millisecond) // let goroutines above block
-	c <- "bar"
-	wg.Wait()
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Errorf("number of calls = %d; want 1", got)
-	}
+		}
+
+		got, err := g.Do("panic-key", func() (any, error) {
+			return "recovered", nil
+		})
+		if err != nil {
+			t.Fatalf("subsequent Do error = %v", err)
+		}
+		if got != "recovered" {
+			t.Fatalf("subsequent Do = %v, want %q", got, "recovered")
+		}
+	})
 }

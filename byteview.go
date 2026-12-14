@@ -17,7 +17,7 @@ func cloneBytes(b []byte) []byte {
 // 读取时共享只读内容，需要可修改的字节切片时再提供副本
 // 不可变的字节视图
 type ByteView struct {
-	b []byte // 不为空，表示缓存内容修改过
+	b []byte
 	s string
 }
 
@@ -118,9 +118,9 @@ func (v ByteView) Reader() io.ReadSeeker {
 
 func (v ByteView) ReadAt(p []byte, off int64) (n int, err error) {
 	if off < 0 {
-		return 0, errors.New("view: invaild offset")
+		return 0, errors.New("view: invalid offset")
 	}
-	if off > int64(v.Len()) {
+	if off >= int64(v.Len()) {
 		return 0, io.EOF
 	}
 	n = v.SliceFrom(int(off)).Copy(p)

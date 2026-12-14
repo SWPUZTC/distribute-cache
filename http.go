@@ -4,6 +4,7 @@ import (
 	"geecache/consistenthash"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 )
@@ -28,12 +29,28 @@ type HTTPPool struct {
 
 func NewHTTPPool(self string) *HTTPPool {
 	return &HTTPPool{
-		self: self,
+		self: strings.TrimRight(self, "/"),
 	}
 }
 
+func parseCachePath(escapedPath string) (groupName, key string, ok bool) {
+	rawGroup, rawKey, found := strings.Cut(escapedPath, "/")
+	if !found || rawGroup == "" || rawKey == "" {
+		return "", "", false
+	}
+	groupName, err := url.PathUnescape(rawGroup)
+	if err != nil || groupName == "" {
+		return "", "", false
+	}
+	key, err = url.PathUnescape(rawKey)
+	if err != nil || key == "" {
+		return "", "", false
+	}
+	return groupName, key, true
+}
+
 func (*HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path, ok := strings.CutPrefix(r.URL.Path, defaultBasePath)
+	rawPath, ok := strings.CutPrefix(r.URL.EscapedPath(), defaultBasePath)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -47,8 +64,8 @@ func (*HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 解析当前缓存名称和key值
-	groupName, key, ok := strings.Cut(path, "/")
-	if !ok || groupName == "" || key == "" {
+	groupName, key, ok := parseCachePath(rawPath)
+	if !ok {
 		http.Error(w, "expected /_groupcache/<group>/<key>", http.StatusBadRequest)
 		return
 	}
@@ -77,16 +94,17 @@ func (*HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *HTTPPool) Set(peers ...string) {
-	// 创建一个新的一致性哈希环
-	ring := consistenthash.New(defaultReplicas, nil)
-	// 将所有的物理节点添加到哈希环中
-	ring.Add(peers...)
+	normalized := make([]string, len(peers))
 	getters := make(map[string]*httpGetter, len(peers))
-	for _, addr := range peers {
-		getters[addr] = &httpGetter{
-			baseURL: addr,
+	for i, addr := range peers {
+		base := strings.TrimRight(addr, "/")
+		normalized[i] = base
+		getters[base] = &httpGetter{
+			baseURL: base,
 		}
 	}
+	ring := consistenthash.New(defaultReplicas, nil)
+	ring.Add(normalized...)
 	p.mu.Lock()
 	p.peers = ring
 	p.httpGetters = getters

@@ -6,6 +6,7 @@ import (
 	"geecache/singleflight"
 	"log"
 	"sync"
+	"sync/atomic"
 )
 
 // 用于定义缓存不存在的时候，查询数据的回调函数
@@ -54,7 +55,7 @@ type Group struct {
 	getter     Getter
 	cacheBytes int64
 	mainCache  cache
-	peers      PeerPick
+	peers      atomic.Pointer[PeerPick]
 	loadGroup  singleflight.Group
 }
 
@@ -69,42 +70,45 @@ func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
 	if value, ok := g.lookupCache(key); ok {
 		return setSinkView(dest, value)
 	}
-	result, err := g.loadGroup.Do(key, func() (any, error) {
+	value, destPopulated, err := g.load(ctx, key, dest)
+	if err != nil {
+		return err
+	}
+	if destPopulated {
+		return nil
+	}
+	return setSinkView(dest, value)
+}
+
+func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView, destPopulated bool, err error) {
+	viewi, err := g.loadGroup.Do(key, func() (any, error) {
 		if value, ok := g.lookupCache(key); ok {
 			return value, nil
 		}
-		var value ByteView
-		if err := g.load(ctx, key, ByteViewSink(&value)); err != nil {
+		if peers := g.peers.Load(); peers != nil {
+			if peer, ok := (*peers).PickPeer(key); ok {
+				value, err := peer.Get(ctx, g.name, key)
+				if err == nil {
+					return value, nil
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				log.Printf("远程查询失败，改为本地加载: %v", err)
+			}
+		}
+		value, err := g.getLocally(ctx, key, dest)
+		if err != nil {
 			return nil, err
 		}
+		destPopulated = true
+		g.populateCache(key, value, &g.mainCache)
 		return value, nil
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		value = viewi.(ByteView)
 	}
-	return setSinkView(dest, result.(ByteView))
-}
-
-func (g *Group) load(ctx context.Context, key string, dest Sink) error {
-	if g.peers != nil {
-		if peer, ok := g.peers.PickPeer(key); ok {
-			value, err := peer.Get(ctx, g.name, key)
-			if err == nil {
-				return setSinkView(dest, value)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			log.Printf("远程查询失败，改为本地加载: %v", err)
-		}
-	}
-	// 从本地资源获取数据
-	value, err := g.getLocally(ctx, key, dest)
-	if err != nil {
-		return err
-	}
-	g.populateCache(key, value, &g.mainCache)
-	return nil
+	return
 }
 
 func (g *Group) getLocally(ctx context.Context, key string, dest Sink) (ByteView, error) {
@@ -132,5 +136,10 @@ func (g *Group) populateCache(key string, value ByteView, c *cache) {
 }
 
 func (g *Group) RegisterPeers(peers PeerPick) {
-	g.peers = peers
+	if peers == nil {
+		panic("RegisterPeers called with nil PeerPick")
+	}
+	if !g.peers.CompareAndSwap(nil, &peers) {
+		panic("RegisterPeers called more than once")
+	}
 }

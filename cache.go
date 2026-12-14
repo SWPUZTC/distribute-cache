@@ -7,7 +7,7 @@ import (
 
 // 连接lru与ByteView
 type cache struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	nbytes int64
 	lru    *lru.Cache
 }
@@ -23,11 +23,15 @@ func (c *cache) add(key string, value ByteView) {
 			},
 		}
 	}
+	if prev, ok := c.lru.Get(key); ok {
+		c.lru.Add(key, value)
+		c.nbytes += int64(value.Len()) - int64(prev.(ByteView).Len())
+		return
+	}
 	c.lru.Add(key, value)
 	c.nbytes += int64(len(key)) + int64(value.Len())
 }
 
-// 这里必须加读锁因为get会修改双向链表
 func (c *cache) get(key string) (value ByteView, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -50,13 +54,16 @@ func (c *cache) removeOldest() {
 }
 
 func (c *cache) bytes() int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.nbytes
 }
 
 func (c *cache) items() int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru == nil {
+		return 0
+	}
 	return int64(c.lru.Len())
 }
