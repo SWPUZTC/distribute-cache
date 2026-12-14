@@ -1,4 +1,4 @@
-.PHONY: test run
+.PHONY: test run proto
 
 PORTS := 8001 8002 8003
 
@@ -21,3 +21,8 @@ run:
 	for port in $(PORTS); do \
 		wait -n || { status=$$?; (( status > 128 )) || exit "$$status"; }; \
 	done
+
+proto:
+	protoc --go_out=. --go_opt=paths=source_relative \
+		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
+		groupcachepb/groupcache.proto

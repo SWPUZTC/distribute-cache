@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+// 当前.proto的命名空间，防止不同proto文件出现同名message或service
+package groupcache;
+
+// 专门给Go语言代码生成器
+option go_package = "geecache/groupcachepb;groupcachepb";
+
+message GetRequest {
+    string group = 1;
+    string key = 2;
+}
+
+message GetResponse {
+    bytes value = 1;
+}
+
+service GroupCache {
+  rpc Get(GetRequest) returns (GetResponse);
+}
+
